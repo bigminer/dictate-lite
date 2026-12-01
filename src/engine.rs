@@ -24,6 +24,7 @@ pub enum Tray {
 /// Shared status the tray icon is derived from.
 pub struct Status {
     pub model_ready: AtomicBool,
+    pub downloading: AtomicBool,
     pub recording: AtomicBool,
     pub pending: AtomicUsize,
     /// A latched failure, shown until the thing that failed works again.
@@ -35,6 +36,7 @@ impl Status {
     pub fn new(notify: Box<dyn Fn() + Send + Sync>) -> Arc<Self> {
         Arc::new(Self {
             model_ready: AtomicBool::new(false),
+            downloading: AtomicBool::new(false),
             recording: AtomicBool::new(false),
             pending: AtomicUsize::new(0),
             problem: Mutex::new(None),
@@ -59,6 +61,8 @@ impl Status {
             (Tray::Error, format!("Dictate - {problem}"))
         } else if self.pending.load(Ordering::SeqCst) > 0 {
             (Tray::Processing, "Dictate - Transcribing...".into())
+        } else if self.downloading.load(Ordering::SeqCst) {
+            (Tray::Loading, "Dictate - Downloading speech model (first run, about 1.5 GB)...".into())
         } else if !self.model_ready.load(Ordering::SeqCst) {
             (Tray::Loading, "Dictate - Loading model...".into())
         } else {
@@ -170,6 +174,17 @@ fn open_mic(cfg: &Config) -> anyhow::Result<Capture> {
 
 /// Loads the model, then transcribes and types queued clips in order.
 pub fn run_transcriber(cfg: Config, status: Arc<Status>, clips: Receiver<Vec<f32>>) {
+    if !cfg.model_path().exists() {
+        status.downloading.store(true, Ordering::SeqCst);
+        status.changed();
+        if let Err(e) = crate::cli::ensure_models(&cfg) {
+            log::error!("Model download failed: {e:#}");
+        }
+        status.downloading.store(false, Ordering::SeqCst);
+        status.changed();
+    } else if let Err(e) = crate::cli::ensure_models(&cfg) {
+        log::warn!("Speech detector download failed: {e:#}");
+    }
     let started = Instant::now();
     let mut transcriber = match Transcriber::load(&cfg) {
         Ok(t) => {

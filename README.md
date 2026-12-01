@@ -9,6 +9,20 @@ Windows hold-to-talk dictation. Hold a hotkey, speak, release: the speech is
 transcribed on the GPU with Whisper and typed into the focused window. Runs in
 the system tray as a single executable, with no Python environment.
 
+## Install
+
+1. Download `dictate-rust-v<version>-win64.zip` from the
+   [releases page](https://github.com/bigminer/dictate-lite/releases) and
+   unzip it anywhere.
+2. Double-click `dictate-rust.exe`. A gray circle appears in the system tray.
+   On first run it downloads the speech model (about 1.5 GB); the circle turns
+   green when ready.
+3. Hold `Alt+F`, speak, release.
+
+Needs Windows 10/11 and an NVIDIA GPU with a current driver. The zip carries
+the NVIDIA cuBLAS and Microsoft C++ runtime DLLs, so no CUDA Toolkit install
+is required. Behaviour without an NVIDIA GPU is untested.
+
 ## Use
 
 ```

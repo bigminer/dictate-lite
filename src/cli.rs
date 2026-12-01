@@ -158,26 +158,55 @@ pub fn download_model(cfg: &Config, name: Option<&str>) -> Result<()> {
     };
     let dir = config::models_dir();
     std::fs::create_dir_all(&dir)?;
-    fetch(&url, &dir.join(format!("ggml-{name}.bin")))?;
-    let vad = dir.join(crate::transcribe::VAD_MODEL_FILE);
-    if !vad.exists() {
-        let url = format!("https://huggingface.co/ggml-org/whisper-vad/resolve/main/{}", crate::transcribe::VAD_MODEL_FILE);
-        fetch(&url, &vad)?;
+    fetch(&url, &dir.join(format!("ggml-{name}.bin")), false)?;
+    fetch_speech_detector(false)
+}
+
+fn fetch_speech_detector(quiet: bool) -> Result<()> {
+    let vad = config::models_dir().join(crate::transcribe::VAD_MODEL_FILE);
+    if vad.exists() {
+        return Ok(());
+    }
+    let url = format!("https://huggingface.co/ggml-org/whisper-vad/resolve/main/{}", crate::transcribe::VAD_MODEL_FILE);
+    fetch(&url, &vad, quiet)
+}
+
+/// First-run setup for the tray app: download whichever of the configured
+/// model and the speech detector is missing. A model given as a file path
+/// is the user's own and is never downloaded.
+pub fn ensure_models(cfg: &Config) -> Result<()> {
+    let model = cfg.model_path();
+    if !model.exists() && model.starts_with(config::models_dir()) {
+        log::info!("Model '{}' not found; downloading (first run)", cfg.model);
+        std::fs::create_dir_all(config::models_dir())?;
+        let url = if cfg.model == "distil-large-v3.5" {
+            "https://huggingface.co/distil-whisper/distil-large-v3.5-ggml/resolve/main/ggml-model.bin".to_string()
+        } else {
+            format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{}.bin", cfg.model)
+        };
+        fetch(&url, &model, true)?;
+    }
+    if model.exists() {
+        std::fs::create_dir_all(config::models_dir())?;
+        fetch_speech_detector(true)?;
     }
     Ok(())
 }
 
-fn fetch(url: &str, dest: &std::path::Path) -> Result<()> {
+fn fetch(url: &str, dest: &std::path::Path, quiet: bool) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let partial = dest.with_extension("bin.part");
     println!("Downloading {url}");
     // curl.exe ships with Windows. Best-effort revocation keeps the download
     // working on networks that block certificate revocation lookups.
-    let status = std::process::Command::new("curl.exe")
-        .args(["-L", "--fail", "--ssl-revoke-best-effort", "-o"])
-        .arg(&partial)
-        .arg(url)
-        .status()
-        .context("run curl.exe")?;
+    let mut curl = std::process::Command::new("curl.exe");
+    curl.args(["-L", "--fail", "--ssl-revoke-best-effort", "-o"]).arg(&partial).arg(url);
+    if quiet {
+        // From the tray app there is no console; do not flash one.
+        curl.arg("-s").creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = curl.status().context("run curl.exe")?;
     if !status.success() {
         let _ = std::fs::remove_file(&partial);
         bail!("download failed ({status})");
