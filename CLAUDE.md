@@ -1,106 +1,60 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Windows hold-to-talk dictation in Rust: hold a hotkey to record, release to
+transcribe with Whisper (whisper.cpp, CUDA) and type into the focused window.
+Version 2 of dictate-lite; the Python version ends at commit `1b1d105`.
 
-## Project Overview
+## Build and test
 
-Windows voice dictation utility using GPU-accelerated Whisper transcription. Hold a hotkey to record, release to transcribe and inject text into the active window. Runs in system tray.
-
-## Quick Start
-
-```batch
-install.bat          :: Setup wizard - configures Python venv, GPU, hotkey, model
-test-install.bat     :: Verify installation works
-start-dictation.bat  :: Run the app (system tray)
+```powershell
+pwsh -File build.ps1                         # release build
+pwsh -File build.ps1 test --release --lib    # unit tests
 ```
 
-## Development
-
-```batch
-:: Activate venv and run directly for testing
-.venv\Scripts\activate
-python src\dictate.py
-
-:: Test TTS utility
-.venv\Scripts\python src\speak.py "Test message"
-
-:: Run with visible console output (for debugging)
-launch.cmd
-```
-
-Logs are written to `%USERPROFILE%\voice-dictation\dictation.log` (level from `LOG_LEVEL` in config, default INFO).
+- Always build with `--release`. Any other profile recompiles whisper.cpp's
+  CUDA kernels, which takes about 48 minutes on the development laptop.
+- Windows locks a running exe. Exit the tray app (or rename the exe) before
+  rebuilding.
+- On networks that block certificate revocation lookups, cargo needs
+  `CARGO_HTTP_CHECK_REVOKE=false` to fetch crates.
 
 ## Architecture
 
-**Control flow in `src/dictate.py`:**
+Three threads, connected by channels. The UI thread never blocks.
 
-1. `main()` → single-instance check → microphone check → tray icon (gray)
-2. Model loads lazily in background → tray turns green
-3. `_register_hotkey()` prefers native Win32 `RegisterHotKey` (`voice_dictation/win_hotkey.py`): a dedicated thread registers the combo and runs a `GetMessageW` loop; `WM_HOTKEY` fires press, then a 10ms `GetAsyncKeyState` poll on that thread detects release
-4. Keyboard-library hooks (`suppress=True`) remain only as fallback: bare-modifier hotkeys (`hook_key`) or a combo another app already owns (`add_hotkey` pair + error tone + orange degraded tray)
-5. Press: `start_recording()` → tray red + ascending tone, audio callback fills `recorded_frames[]`
-6. Release: `stop_recording_and_transcribe()` → descending tone → tray yellow → transcribe → burst-paced `keyboard.write()` → tray green
-7. Watchdogs back all of it up: recording-state (release fallback, timeout), keyboard-hook (polling rescue + re-registration), stream-health (reopen with backoff, loud alert after repeated failures)
+1. **UI thread** (`ui.rs`): hidden window, tray icon, `RegisterHotKey`.
+   `WM_HOTKEY` is treated as a hint and confirmed against `GetAsyncKeyState`;
+   a 10 ms timer detects release. Both only send `RecorderCmd`s.
+2. **Recorder thread** (`engine.rs`, `capture.rs`): opens the mic per press via
+   WASAPI by endpoint id (enumerated fresh each time), closes it on release,
+   queues the clip.
+3. **Transcriber thread** (`engine.rs`, `transcribe.rs`): loads the model, then
+   processes clips in order: loudness gate, Silero speech detector, split at
+   pauses if over 28 s, Whisper, sanitize, type.
 
-**Open Mic / Wake Word mode (optional, toggle from tray):**
+Pure logic with unit tests lives in `hotkey.rs`, `text.rs`, `audio_logic.rs`
+and `config.rs`. Win32 calls live in `ui.rs`, `capture.rs`, `inject.rs`.
 
-1. Audio callback feeds `SharedAudioBuffer` with int16 frames when wake word mode is enabled
-2. `run_wake_word_listener()` reads frames, runs OpenWakeWord predict (~5ms/frame on CPU)
-3. Wake word score >= threshold → `start_recording()` callback + ascending tone
-4. During recording, audio RMS energy tracks speech activity
-5. `silence_timeout_s` of low energy → `stop_and_transcribe()` + descending tone
-6. Same Whisper pipeline as hotkey mode; both modes can coexist simultaneously
+## Decisions worth knowing
 
-**Key design decisions:**
-- Hotkey detection is `RegisterHotKey` (registration), not a keyboard hook: survives lock/unlock, suppresses nothing (so `GetAsyncKeyState` watchdogs always see true key state), and cannot stall the keyboard. Modifiers are side-agnostic (left ctrl triggers a right-ctrl combo)
-- Failures are loud, never silent: error tone + orange DEGRADED tray latch on hook death or persistent audio-recovery failure
-- Audio uses callback-based streaming (16kHz mono float32) rather than blocking reads
-- Text injection paced in bursts (32 chars full-speed + 100ms pause by default) to prevent Claude Code TUI crash; `INJECT_CHUNK_CHARS = 0` restores the legacy flat 10ms/char throttle
-- Single-instance enforced via PID file at `%TEMP%\voice-dictation.lock`
-- Wake word detection is lightweight CPU-only (OpenWakeWord ONNX); Whisper only invoked on activation
-- Two `pythonw.exe` processes per launch is normal: the venv launcher shim parents the real interpreter — never kill the shim (its job object kills the app)
+- **Mic open only while recording.** A Bluetooth headset held open drops to
+  call-quality audio.
+- **Mic preference is saved only on explicit tray selection.** A fallback to
+  the default mic never overwrites it.
+- **Typing is Unicode `SendInput` in 32-char bursts with 100 ms pauses.** The
+  pacing exists because faster input crashed Claude Code's terminal UI. Do
+  not replace it with clipboard paste.
+- **Typing waits for Alt/Ctrl/Win to be released before every burst.**
+- **Clips are never sent to Whisper without detected speech.** It invents
+  words ("you", "so") for silence and noise.
+- **Long clips are cut at pauses.** The distil model garbles text at 30 s
+  window boundaries, with or without timestamps.
+- **Failures are loud:** error tone plus orange tray icon with the reason.
 
-## Key Files
+## Runtime files
 
-| File | Purpose |
-|------|---------|
-| `src/dictate.py` | Main app - system tray, hotkey, transcription loop |
-| `src/voice_dictation/win_hotkey.py` | Native RegisterHotKey detection: combo parsing + message-loop listener thread |
-| `src/voice_dictation/watchdog_loops.py` | Recording, stream-health, and keyboard-hook watchdog loops + VK map |
-| `src/speak.py` | Edge TTS utility - async audio generation + PowerShell playback |
-| `src/claude_status_tts.py` | Claude Code status line wrapper with context % alerts |
-| `src/config.py` | User config (generated by install.bat) |
-| `src/config.example.py` | Config template with all options documented |
-| `src/voice_dictation/wake_word_listener.py` | Wake word detection loop with energy-based silence timeout |
-| `src/voice_dictation/shared_audio_buffer.py` | Thread-safe audio frame FIFO for wake word pipeline |
-| `src/voice_dictation/wake_word_mode.py` | Enable/disable/toggle state for wake word mode |
-| `src/voice_dictation/transcription_file_writer.py` | Plain text transcription log writer |
-
-## Configuration Options
-
-Generated by `install.bat` or copy from `src/config.example.py`:
-
-```python
-HOTKEY = 'alt+f'          # Hold to record, release to transcribe
-MODEL_SIZE = 'small'      # tiny, base, small, medium, large, large-v3-turbo
-BEAM_SIZE = 5             # Whisper decode beam: 1 = greedy (fastest), 5 = default
-LANGUAGE = 'en'           # 'en', 'auto', or language code
-DEVICE = 'cuda'           # 'cuda' for GPU, 'cpu' for CPU-only
-COMPUTE_TYPE = 'float16'  # 'float16' for GPU, 'int8' for CPU
-AUDIO_DEVICE = None       # None = system default, or device index
-NOISE_REDUCTION = False   # Filter background noise (requires noisereduce)
-USE_CLIPBOARD = False     # Backup text to clipboard (opt-in)
-VOCABULARY = ''           # Custom words: 'Claude, TypeScript, JIRA'
-INJECT_CHUNK_CHARS = 32   # Chars per full-speed injection burst (0 = flat 10ms/char)
-INJECT_CHUNK_PAUSE_S = 0.1  # Pause between injection bursts
-WAKE_WORD_ENABLED = False # Open mic mode on at launch
-WAKE_WORD_MODEL = 'hey_jarvis_v0.1'  # Pre-trained or custom .onnx
-WAKE_WORD_THRESHOLD = 0.5           # Detection confidence 0.0-1.0
-WAKE_WORD_SILENCE_TIMEOUT_S = 2.0   # Silence to end segment
-WAKE_WORD_OUTPUT_FILE = None         # Optional transcription log path
-```
-
-## Model Cache
-
-Whisper models download to `%USERPROFILE%\.cache\huggingface\hub` on first run.
-Sizes: tiny ~75MB, base ~150MB, small ~500MB, medium ~1.5GB, large-v3-turbo ~1.6GB, large ~3GB
+`%LOCALAPPDATA%\dictate-rust\`: `config.toml`, `models\`, `dictate-rust.log`,
+`state.json`. `DICTATE_RUST_DIR` relocates config and logs (models stay put)
+and gives that profile its own single-instance lock, which is how tests run
+beside a live instance. `DICTATE_RUST_TEST_WAV` substitutes a WAV for the
+microphone audio.
