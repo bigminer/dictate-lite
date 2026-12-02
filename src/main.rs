@@ -122,6 +122,7 @@ fn main() {
 
     log::info!("==== dictate-rust {} starting (pid {}) ====", env!("CARGO_PKG_VERSION"), std::process::id());
     engine::write_state("starting", None);
+    engine::set_tone_lead_in(cfg.tone_lead_in_ms);
     let hotkey = hotkey::parse(&cfg.hotkey).unwrap_or_else(|e| fatal(&format!("Invalid hotkey in config: {e}")));
     if !config::config_path().exists() {
         if let Err(e) = cfg.save(&config::config_path()) {

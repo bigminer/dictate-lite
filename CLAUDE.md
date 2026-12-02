@@ -49,6 +49,13 @@ and `config.rs`. Win32 calls live in `ui.rs`, `capture.rs`, `inject.rs`.
   words ("you", "so") for silence and noise.
 - **Long clips are cut at pauses.** The distil model garbles text at 30 s
   window boundaries, with or without timestamps.
+- **Tones are `Beep` over a looping silent `PlaySound`, when
+  `tone_lead_in_ms` is set.** An idle Bluetooth headset takes several hundred
+  ms to wake and swallows the 160 ms tones. The first tone starts the silence
+  and waits the lead-in; the silence then runs until 3 minutes after the last
+  tone so later tones are immediate. Do not play the tones through
+  `PlaySound`: it runs one sound per process, so each tone restarted the
+  silence and was dropped.
 - **Failures are loud:** error tone plus orange tray icon with the reason.
 
 ## Runtime files

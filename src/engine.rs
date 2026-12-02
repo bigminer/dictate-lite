@@ -7,10 +7,12 @@ use crate::capture::{self, Capture};
 use crate::config::{self, Config};
 use crate::transcribe::Transcriber;
 use crate::{inject, text};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use windows::core::PCWSTR;
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FLAGS, SND_LOOP, SND_MEMORY, SND_NODEFAULT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tray {
@@ -71,12 +73,70 @@ impl Status {
     }
 }
 
+static TONE_LEAD_IN_MS: AtomicU32 = AtomicU32::new(0);
+
+/// Set once at startup from the config; tones are played from places that
+/// have no config in reach (the panic hook, the UI thread).
+pub fn set_tone_lead_in(ms: u32) {
+    TONE_LEAD_IN_MS.store(ms, Ordering::Relaxed);
+}
+
+/// How long silence keeps playing after a tone so a Bluetooth headset stays
+/// awake and the next tone needs no lead-in.
+const KEEP_AWAKE: Duration = Duration::from_secs(180);
+
 pub fn tone(first: u32, second: u32, ms: u32) {
-    std::thread::spawn(move || unsafe {
-        use windows::Win32::System::Diagnostics::Debug::Beep;
-        let _ = Beep(first, ms);
-        let _ = Beep(second, ms);
+    static TONES: OnceLock<Sender<[u32; 3]>> = OnceLock::new();
+    let tones = TONES.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || run_tones(rx));
+        tx
     });
+    let _ = tones.send([first, second, ms]);
+}
+
+/// Plays tones one at a time. With a lead-in configured, silence loops from
+/// the first tone until `KEEP_AWAKE` after the last one. The tones are a
+/// separate stream (Beep) so the loop is never interrupted: restarting it
+/// around each tone dropped the tone on a Bluetooth headset.
+fn run_tones(tones: Receiver<[u32; 3]>) {
+    use windows::Win32::System::Diagnostics::Debug::Beep;
+    let silence = audio_logic::silence_wav(1000);
+    let mut awake_until: Option<Instant> = None;
+    loop {
+        let received = match awake_until {
+            Some(until) => tones.recv_timeout(until.saturating_duration_since(Instant::now())),
+            None => tones.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let [first, second, ms] = match received {
+            Ok(tone) => tone,
+            Err(RecvTimeoutError::Timeout) => {
+                unsafe {
+                    let _ = PlaySoundW(PCWSTR::null(), None, SND_FLAGS(0));
+                }
+                awake_until = None;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
+        let configured = TONE_LEAD_IN_MS.load(Ordering::Relaxed);
+        let lead_in = audio_logic::tone_lead_in(configured, awake_until.is_some());
+        if lead_in > 0 {
+            // With SND_MEMORY the "name" is a pointer to the WAV bytes.
+            unsafe {
+                let name = PCWSTR(silence.as_ptr() as *const u16);
+                let _ = PlaySoundW(name, None, SND_MEMORY | SND_NODEFAULT | SND_ASYNC | SND_LOOP);
+            }
+            std::thread::sleep(Duration::from_millis(lead_in as u64));
+        }
+        unsafe {
+            let _ = Beep(first, ms);
+            let _ = Beep(second, ms);
+        }
+        if configured > 0 {
+            awake_until = Some(Instant::now() + KEEP_AWAKE);
+        }
+    }
 }
 
 pub fn start_tone() {
