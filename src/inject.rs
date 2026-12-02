@@ -14,6 +14,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 const CF_UNICODETEXT: u32 = 13;
 // Ctrl, Alt, Left/Right Win: held, they turn typed characters into shortcuts.
 const SHORTCUT_MODIFIERS: [i32; 4] = [0x11, 0x12, 0x5B, 0x5C];
+// Unassigned virtual key: no application binds it.
+const MENU_MASK_KEY: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
 
 pub fn is_key_down(vk: u32) -> bool {
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
@@ -71,6 +73,12 @@ pub fn type_text(text: &str, chunk_chars: usize, pause: Duration, modifier_timeo
         send(&inputs)?;
     }
     Ok(())
+}
+
+/// Tap an unassigned key while Alt is held, so the focused app sees an Alt
+/// combination rather than a bare Alt tap and leaves its menu bar closed.
+pub fn send_menu_mask() -> Result<()> {
+    send(&[key(MENU_MASK_KEY, 0, KEYBD_EVENT_FLAGS(0)), key(MENU_MASK_KEY, 0, KEYEVENTF_KEYUP)])
 }
 
 pub fn press_enter() -> Result<()> {

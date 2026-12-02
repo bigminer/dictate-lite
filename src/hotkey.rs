@@ -111,6 +111,12 @@ impl Hotkey {
     pub fn is_held(&self, is_down: impl Fn(u32) -> bool) -> bool {
         self.held_groups.iter().all(|g| g.iter().any(|&vk| is_down(vk)))
     }
+
+    /// RegisterHotKey swallows the main key, so the focused app sees Alt go
+    /// down and up alone and opens its menu bar on release.
+    pub fn needs_menu_mask(&self) -> bool {
+        self.modifiers & MOD_ALT != 0
+    }
 }
 
 #[cfg(test)]
@@ -145,6 +151,14 @@ mod tests {
         assert!(parse("alt+nope").is_err());
         assert!(parse("f+alt").is_err());
         assert!(parse("").is_err());
+    }
+
+    #[test]
+    fn only_alt_hotkeys_need_a_menu_mask() {
+        assert!(parse("alt+f").unwrap().needs_menu_mask());
+        assert!(parse("ctrl+alt+f").unwrap().needs_menu_mask());
+        assert!(!parse("ctrl+f9").unwrap().needs_menu_mask());
+        assert!(!parse("f9").unwrap().needs_menu_mask());
     }
 
     #[test]

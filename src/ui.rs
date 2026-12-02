@@ -176,6 +176,11 @@ fn on_hotkey(hwnd: HWND, app: &App) {
         log::info!("Hotkey message arrived but the keys are not held; ignored");
         return;
     }
+    if app.hotkey.needs_menu_mask() {
+        if let Err(e) = inject::send_menu_mask() {
+            log::warn!("Could not send the menu mask key: {e:#}");
+        }
+    }
     ui.hold_started = Some(Instant::now());
     let _ = app.recorder.send(RecorderCmd::Start);
     unsafe {
