@@ -72,12 +72,16 @@ pub fn list_mics() -> Result<(Vec<Mic>, Option<String>)> {
     }
 }
 
-/// A live capture stream. Samples accumulate until `stop` is called.
+/// A live capture stream. Samples accumulate until `stop` or `pause`.
 pub struct Capture {
     stop: Arc<AtomicBool>,
+    /// False while the stream is held open between dictations: audio is
+    /// still drained from the device but thrown away.
+    recording: Arc<AtomicBool>,
     samples: Arc<Mutex<Vec<f32>>>,
     failed: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
+    pub mic_id: String,
     pub open_ms: u128,
 }
 
@@ -86,19 +90,21 @@ impl Capture {
     /// or with the reason it could not be opened.
     pub fn start(mic_id: &str) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
+        let recording = Arc::new(AtomicBool::new(true));
         let samples = Arc::new(Mutex::new(Vec::with_capacity(SAMPLE_RATE as usize * 30)));
         let failed = Arc::new(Mutex::new(None));
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let started = Instant::now();
 
         let thread = {
-            let (stop, samples, failed, id) = (stop.clone(), samples.clone(), failed.clone(), mic_id.to_string());
+            let (stop, recording, samples, failed, id) =
+                (stop.clone(), recording.clone(), samples.clone(), failed.clone(), mic_id.to_string());
             std::thread::Builder::new().name("capture".into()).spawn(move || {
                 init_com();
                 match unsafe { open_stream(&id) } {
                     Ok(stream) => {
                         let _ = ready_tx.send(Ok(()));
-                        if let Err(e) = unsafe { pump(&stream, &stop, &samples) } {
+                        if let Err(e) = unsafe { pump(&stream, &stop, &recording, &samples) } {
                             *failed.lock().unwrap() = Some(format!("{e:#}"));
                         }
                         unsafe {
@@ -114,7 +120,15 @@ impl Capture {
         };
 
         match ready_rx.recv_timeout(OPEN_TIMEOUT) {
-            Ok(Ok(())) => Ok(Self { stop, samples, failed, thread: Some(thread), open_ms: started.elapsed().as_millis() }),
+            Ok(Ok(())) => Ok(Self {
+                stop,
+                recording,
+                samples,
+                failed,
+                thread: Some(thread),
+                mic_id: mic_id.to_string(),
+                open_ms: started.elapsed().as_millis(),
+            }),
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 stop.store(true, Ordering::SeqCst);
@@ -132,6 +146,25 @@ impl Capture {
         }
         let samples = std::mem::take(&mut *self.samples.lock().unwrap());
         (samples, self.failed.lock().unwrap().take())
+    }
+
+    /// End a recording but keep the stream open. Returns what `stop` would.
+    pub fn pause(&mut self) -> (Vec<f32>, Option<String>) {
+        self.recording.store(false, Ordering::SeqCst);
+        let samples = std::mem::take(&mut *self.samples.lock().unwrap());
+        (samples, self.failed.lock().unwrap().take())
+    }
+
+    /// Start a new recording on a stream held open by `pause`.
+    pub fn resume(&mut self) {
+        self.samples.lock().unwrap().clear();
+        self.recording.store(true, Ordering::SeqCst);
+        self.open_ms = 0;
+    }
+
+    /// False once the stream has ended, e.g. the device was unplugged.
+    pub fn is_alive(&self) -> bool {
+        self.thread.as_ref().is_some_and(|t| !t.is_finished())
     }
 }
 
@@ -183,7 +216,7 @@ unsafe fn open_stream(mic_id: &str) -> Result<Stream> {
     Ok(Stream { client, capture, event })
 }
 
-unsafe fn pump(stream: &Stream, stop: &AtomicBool, samples: &Mutex<Vec<f32>>) -> Result<()> {
+unsafe fn pump(stream: &Stream, stop: &AtomicBool, recording: &AtomicBool, samples: &Mutex<Vec<f32>>) -> Result<()> {
     let mut silent_waits = 0;
     while !stop.load(Ordering::SeqCst) {
         if WaitForSingleObject(stream.event, 100) != WAIT_OBJECT_0 {
@@ -203,7 +236,7 @@ unsafe fn pump(stream: &Stream, stop: &AtomicBool, samples: &Mutex<Vec<f32>>) ->
             let mut count = 0;
             let mut flags = 0;
             stream.capture.GetBuffer(&mut data, &mut count, &mut flags, None, None)?;
-            {
+            if recording.load(Ordering::SeqCst) {
                 let mut out = samples.lock().unwrap();
                 if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
                     out.extend(std::iter::repeat(0.0).take(count as usize));

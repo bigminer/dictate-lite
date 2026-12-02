@@ -93,6 +93,13 @@ pub fn choose_mic<'a>(
     }
 }
 
+/// Whether a microphone held open since the last dictation can serve the
+/// next one: its stream must still be running and it must still be the
+/// microphone a fresh enumeration would choose.
+pub fn can_reuse_mic(held_id: &str, wanted_id: &str, held_alive: bool) -> bool {
+    held_alive && held_id == wanted_id
+}
+
 pub const TONE_RATE: u32 = 44_100;
 
 /// A 16-bit mono WAV of silence. Looped, it keeps an idle Bluetooth headset's
@@ -217,6 +224,13 @@ mod tests {
         let m = mics();
         assert_eq!(choose_mic(&m, Some("a"), "h", "x"), MicChoice::Preferred(&m[1]));
         assert_eq!(choose_mic(&m, Some("a"), "gone", "Headset"), MicChoice::Preferred(&m[1]));
+    }
+
+    #[test]
+    fn held_mic_is_reused_only_if_alive_and_still_the_wanted_one() {
+        assert!(can_reuse_mic("h", "h", true));
+        assert!(!can_reuse_mic("h", "a", true));
+        assert!(!can_reuse_mic("h", "h", false));
     }
 
     #[test]

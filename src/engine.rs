@@ -155,7 +155,8 @@ pub enum RecorderCmd {
 }
 
 /// Owns the microphone. Start opens it (and plays the start tone once audio
-/// is flowing); Stop closes it and queues the clip for transcription.
+/// is flowing); Stop queues the clip for transcription and closes it, or
+/// holds it open for `mic_hold_open_seconds` so the next Start is instant.
 pub fn run_recorder(
     cfg: Arc<Mutex<Config>>,
     status: Arc<Status>,
@@ -163,7 +164,22 @@ pub fn run_recorder(
     clips: Sender<Vec<f32>>,
 ) {
     let mut live: Option<Capture> = None;
-    for cmd in commands {
+    // A microphone kept open after a dictation, and when to release it.
+    let mut held: Option<(Capture, Instant)> = None;
+    loop {
+        let received = match &held {
+            Some((_, release_at)) => commands.recv_timeout(release_at.saturating_duration_since(Instant::now())),
+            None => commands.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        let cmd = match received {
+            Ok(cmd) => cmd,
+            Err(RecvTimeoutError::Timeout) => {
+                held = None;
+                log::info!("Microphone released after the hold window");
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        };
         match cmd {
             RecorderCmd::Start => {
                 if live.is_some() {
@@ -171,7 +187,7 @@ pub fn run_recorder(
                 }
                 // Snapshot so the UI thread never waits on a slow mic open.
                 let snapshot = cfg.lock().unwrap().clone();
-                match open_mic(&snapshot) {
+                match open_mic(&snapshot, held.take().map(|(capture, _)| capture)) {
                     Ok(capture) => {
                         log::info!("Recording started (mic opened in {}ms)", capture.open_ms);
                         live = Some(capture);
@@ -190,8 +206,17 @@ pub fn run_recorder(
                 }
             }
             RecorderCmd::Stop => {
-                let Some(capture) = live.take() else { continue };
-                let (mut samples, failure) = capture.stop();
+                let Some(mut capture) = live.take() else { continue };
+                let hold = Duration::from_secs(cfg.lock().unwrap().mic_hold_open_seconds);
+                let (mut samples, failure) = if hold.is_zero() {
+                    capture.stop()
+                } else {
+                    let ended = capture.pause();
+                    if ended.1.is_none() {
+                        held = Some((capture, Instant::now() + hold));
+                    }
+                    ended
+                };
                 // Test seam: stand in a WAV for the microphone audio.
                 if let Some(wav) = std::env::var_os("DICTATE_RUST_TEST_WAV") {
                     match crate::cli::read_wav(&wav.to_string_lossy()) {
@@ -218,7 +243,9 @@ pub fn run_recorder(
     }
 }
 
-fn open_mic(cfg: &Config) -> anyhow::Result<Capture> {
+/// Open the chosen microphone, or resume `held` if it is still that one.
+/// A held microphone that is not reused is dropped, which closes it.
+fn open_mic(cfg: &Config, held: Option<Capture>) -> anyhow::Result<Capture> {
     let (mics, default_id) = capture::list_mics()?;
     let mic = match audio_logic::choose_mic(&mics, default_id.as_deref(), &cfg.mic_id, &cfg.mic_name) {
         MicChoice::Preferred(m) | MicChoice::Default(m) => m,
@@ -228,6 +255,12 @@ fn open_mic(cfg: &Config) -> anyhow::Result<Capture> {
         }
         MicChoice::None => anyhow::bail!("no microphone connected"),
     };
+    if let Some(mut held) = held {
+        if audio_logic::can_reuse_mic(&held.mic_id, &mic.id, held.is_alive()) {
+            held.resume();
+            return Ok(held);
+        }
+    }
     log::debug!("Opening microphone '{}'", mic.name);
     Capture::start(&mic.id)
 }
