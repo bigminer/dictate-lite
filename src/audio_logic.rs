@@ -93,9 +93,62 @@ pub fn choose_mic<'a>(
     }
 }
 
+pub const TONE_RATE: u32 = 44_100;
+
+/// A 16-bit mono WAV of silence. Looped, it keeps an idle Bluetooth headset's
+/// playback link awake, which otherwise swallows the short tones.
+pub fn silence_wav(ms: u32) -> Vec<u8> {
+    let data_len = TONE_RATE * ms / 1000 * 2;
+    let mut wav = Vec::with_capacity(44 + data_len as usize);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&TONE_RATE.to_le_bytes());
+    wav.extend_from_slice(&(TONE_RATE * 2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    wav.resize(44 + data_len as usize, 0);
+    wav
+}
+
+/// Lead-in for the next tone. A headset already kept awake needs none, so
+/// the tone is immediate.
+pub fn tone_lead_in(configured_ms: u32, kept_awake: bool) -> u32 {
+    if kept_awake {
+        0
+    } else {
+        configured_ms
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lead_in_is_only_used_while_the_headset_is_asleep() {
+        assert_eq!(tone_lead_in(800, false), 800);
+        assert_eq!(tone_lead_in(800, true), 0);
+        assert_eq!(tone_lead_in(0, false), 0);
+    }
+
+    #[test]
+    fn silence_wav_is_a_valid_wav_of_zeros() {
+        let wav = silence_wav(1000);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..16], b"WAVEfmt ");
+        assert_eq!(&wav[36..40], b"data");
+        assert_eq!(u32::from_le_bytes(wav[4..8].try_into().unwrap()) as usize, wav.len() - 8);
+        assert_eq!(u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize, wav.len() - 44);
+        // One second of 16-bit mono at 44.1 kHz.
+        assert_eq!(wav.len() - 44, 2 * TONE_RATE as usize);
+        assert!(wav[44..].iter().all(|&b| b == 0));
+    }
 
     fn tone(seconds: f32, amplitude: f32) -> Vec<f32> {
         (0..(seconds * SAMPLE_RATE as f32) as usize)

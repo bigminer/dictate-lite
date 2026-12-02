@@ -30,6 +30,11 @@ pub struct Config {
     pub inject_chunk_chars: usize,
     pub inject_chunk_pause_ms: u64,
     pub max_recording_seconds: u64,
+    /// Silence played before each tone. An idle Bluetooth headset needs a few
+    /// hundred ms to wake and otherwise clips or drops the tone. When set,
+    /// silence also plays for 3 minutes after each tone to keep the headset
+    /// awake, so later tones are immediate. 0 = neither.
+    pub tone_lead_in_ms: u32,
     /// "debug", "info", "warn", "error".
     pub log_level: String,
 }
@@ -52,6 +57,7 @@ impl Default for Config {
             inject_chunk_chars: 32,
             inject_chunk_pause_ms: 100,
             max_recording_seconds: 120,
+            tone_lead_in_ms: 0,
             log_level: "info".into(),
         }
     }
@@ -103,6 +109,7 @@ impl Config {
         self.max_typed_chars = self.max_typed_chars.max(1);
         self.speech_threshold = self.speech_threshold.max(0.0);
         self.max_recording_seconds = self.max_recording_seconds.clamp(1, 600);
+        self.tone_lead_in_ms = self.tone_lead_in_ms.min(2000);
         self
     }
 
@@ -178,6 +185,17 @@ mod tests {
         let path = std::env::temp_dir().join(format!("dictate-rust-bad-{}.toml", std::process::id()));
         std::fs::write(&path, "hotkey = [").unwrap();
         assert!(Config::load(&path).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn tone_lead_in_defaults_to_zero_and_is_capped() {
+        assert_eq!(Config::default().tone_lead_in_ms, 0);
+        let path = std::env::temp_dir().join(format!("dictate-rust-tone-{}.toml", std::process::id()));
+        std::fs::write(&path, "tone_lead_in_ms = 400\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().tone_lead_in_ms, 400);
+        std::fs::write(&path, "tone_lead_in_ms = 99999\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().tone_lead_in_ms, 2000);
         std::fs::remove_file(&path).unwrap();
     }
 
