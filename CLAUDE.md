@@ -37,8 +37,12 @@ and `config.rs`. Win32 calls live in `ui.rs`, `capture.rs`, `inject.rs`.
 
 ## Decisions worth knowing
 
-- **Mic open only while recording.** A Bluetooth headset held open drops to
-  call-quality audio.
+- **Mic open only while recording, unless `mic_hold_open_seconds` is set.**
+  A Bluetooth headset held open drops to call-quality audio, so that is the
+  default. But its mic takes about a second to open, which loses the first
+  words; the hold window keeps it open (audio discarded) after a dictation
+  so the next one starts instantly. The held mic is reused only if it is
+  still alive and still the one a fresh enumeration picks.
 - **Mic preference is saved only on explicit tray selection.** A fallback to
   the default mic never overwrites it.
 - **Typing is Unicode `SendInput` in 32-char bursts with 100 ms pauses.** The

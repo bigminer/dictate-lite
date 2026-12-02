@@ -35,6 +35,11 @@ pub struct Config {
     /// silence also plays for 3 minutes after each tone to keep the headset
     /// awake, so later tones are immediate. 0 = neither.
     pub tone_lead_in_ms: u32,
+    /// Keep the microphone open (audio discarded) this long after a
+    /// dictation, so the next one starts instantly. A Bluetooth headset mic
+    /// takes about a second to open and loses the first words. While held,
+    /// the headset stays in call-quality audio. 0 = open only while recording.
+    pub mic_hold_open_seconds: u64,
     /// "debug", "info", "warn", "error".
     pub log_level: String,
 }
@@ -58,6 +63,7 @@ impl Default for Config {
             inject_chunk_pause_ms: 100,
             max_recording_seconds: 120,
             tone_lead_in_ms: 0,
+            mic_hold_open_seconds: 0,
             log_level: "info".into(),
         }
     }
@@ -110,6 +116,7 @@ impl Config {
         self.speech_threshold = self.speech_threshold.max(0.0);
         self.max_recording_seconds = self.max_recording_seconds.clamp(1, 600);
         self.tone_lead_in_ms = self.tone_lead_in_ms.min(2000);
+        self.mic_hold_open_seconds = self.mic_hold_open_seconds.min(3600);
         self
     }
 
@@ -196,6 +203,17 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap().tone_lead_in_ms, 400);
         std::fs::write(&path, "tone_lead_in_ms = 99999\n").unwrap();
         assert_eq!(Config::load(&path).unwrap().tone_lead_in_ms, 2000);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn mic_hold_open_defaults_to_zero_and_is_capped() {
+        assert_eq!(Config::default().mic_hold_open_seconds, 0);
+        let path = std::env::temp_dir().join(format!("dictate-rust-hold-{}.toml", std::process::id()));
+        std::fs::write(&path, "mic_hold_open_seconds = 600\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().mic_hold_open_seconds, 600);
+        std::fs::write(&path, "mic_hold_open_seconds = 99999\n").unwrap();
+        assert_eq!(Config::load(&path).unwrap().mic_hold_open_seconds, 3600);
         std::fs::remove_file(&path).unwrap();
     }
 

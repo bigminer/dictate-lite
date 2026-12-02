@@ -73,6 +73,7 @@ inject_chunk_chars = 32       # typed per burst (0 = one char per 10 ms)
 inject_chunk_pause_ms = 100
 max_recording_seconds = 120
 tone_lead_in_ms = 0           # Bluetooth headsets: try 800 if tones clip or drop
+mic_hold_open_seconds = 0     # Bluetooth mics: try 600 if first words are lost
 log_level = "info"
 ```
 
